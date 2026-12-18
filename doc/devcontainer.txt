@@ -1,0 +1,498 @@
+*devcontainer.nvim*  Manage Dev Containers through the official CLI
+
+==============================================================================
+CONTENTS                                                    *devcontainer-toc*
+
+1. Introduction ....................................... |devcontainer-intro|
+2. Requirements ................................... |devcontainer-requirements|
+3. Setup ............................................. |devcontainer-setup|
+4. Commands ....................................... |devcontainer-commands|
+5. Lua API ............................................. |devcontainer-api|
+6. Configuration ............................... |devcontainer-configuration|
+7. Shell terminal ................................ |devcontainer-terminal|
+8. Statusline .................................... |devcontainer-statusline|
+9. Health and logs .............................. |devcontainer-health-logs|
+10. Limitations ................................ |devcontainer-limitations|
+11. Testing and integration checklist ............. |devcontainer-testing|
+
+==============================================================================
+1. INTRODUCTION                                            *devcontainer-intro*
+
+devcontainer.nvim manages Dev Containers by delegating everything to the official
+`devcontainer` CLI (@devcontainers/cli). It provides container lifecycle commands
+(up, build, rebuild, rebuild without cache, stop), a resizable shell terminal
+(float, vertical, horizontal), and a statusline component.
+
+The plugin never parses devcontainer.json. Config "presence" is a filesystem check
+for `.devcontainer/devcontainer.json`, `.devcontainer.json`, or an explicit
+`config_file`. Config "content" (remoteUser, remoteWorkspaceFolder, etc.) comes only
+from CLI output.
+
+Per-workspace state is keyed by canonical workspace root. CLI and Docker calls are
+asynchronous; statusline rendering reads cached state only. The plugin does not
+hijack your statusline or define default editing keymaps (only terminal-buffer
+mappings described in |devcontainer-terminal| and opt-in `<Plug>` mappings).
+
+==============================================================================
+2. REQUIREMENTS                                         *devcontainer-requirements*
+
+- Neovim >= 0.10 (`vim.system`, `jobstart`, `vim.uv`).
+- The `devcontainer` CLI on `PATH`, or configured via `cli_path`.
+- Docker CLI and daemon, or configured via `docker_path`.
+- A shell available inside the container; the default is `bash`, configurable via
+  `terminal.shell`.
+
+No Lua dependencies are required.
+
+==============================================================================
+3. SETUP                                                     *devcontainer-setup*
+
+Place the repository on `runtimepath` (or install with your plugin manager). The
+plugin file `plugin/devcontainer.lua` creates the user commands with defaults so
+they work before `setup()`:
+
+>lua
+    require("devcontainer").setup({
+      -- optional overrides, see |devcontainer-configuration|
+    })
+<
+
+`setup()` validates and merges options, defines highlight groups, registers
+autocommands and user commands, and starts an initial async refresh for the current
+workspace. Calling it again re-applies configuration and resets the plugin's
+autocommand group/poll timer.
+
+Workspace detection:
+- By default, start from the current buffer's file directory (or `cwd` for special
+  buffers), walk upward, and check `.devcontainer/devcontainer.json` first, then
+  `.devcontainer.json` at each directory. The workspace root is the directory
+  containing the found config, canonicalized with `uv.fs_realpath`.
+- `config_file` sets an explicit config path passed as `--config`. It may be
+  absolute or relative to `cwd` (or to the `workspace_folder` override root). When
+  set without `workspace_folder`, the workspace root is the parent of the
+  `.devcontainer` directory containing it, or `cwd` if outside `.devcontainer`.
+- `workspace_folder = function(ctx) return "/abs/path" end` overrides workspace
+  detection; `ctx` contains `{ cwd, bufnr, winid }`. Must return a non-empty path
+  string.
+
+==============================================================================
+4. COMMANDS                                           *devcontainer-commands*
+
+:DevcontainerUp                                          *:DevcontainerUp*
+    Start/create the container for the current workspace.
+
+:DevcontainerBuild[!]                                    *:DevcontainerBuild*
+    Build the image without running. With `!`, pass `--no-cache`.
+
+:DevcontainerRebuild[!]                                  *:DevcontainerRebuild*
+    Recreate the container via `up --remove-existing-container`. With `!`, also
+    pass `--build-no-cache`.
+
+:DevcontainerStop                                        *:DevcontainerStop*
+    Find the workspace container via Docker labels and run
+    `docker stop -t <stop.timeout> <id>`. If none exists, notify and succeed
+    as a no-op.
+
+:DevcontainerShell                                       *:DevcontainerShell*
+    Toggle the shell terminal for the current workspace. See
+    |devcontainer-terminal|.
+
+:DevcontainerStatus                                      *:DevcontainerStatus*
+    Refresh presence and Docker discovery, then print detailed cached state
+    (workspace, config path, has_config, container state/id, activity, remote
+    user/workspace, last error).
+
+:DevcontainerLogs                                        *:DevcontainerLogs*
+    Open a scratch buffer with recent CLI stderr/stdout-on-error and Docker
+    errors/spawn failures for the current workspace. Logs are kept in a 200 KB
+    per-workspace ring.
+
+:DevcontainerRefresh                                     *:DevcontainerRefresh*
+    Async presence re-check plus Docker label discovery for the current
+    workspace; never blocks the UI.
+
+Commands refuse when no config is found or when another operation for that
+workspace is already active ("already starting/building/stopping"). Success and
+errors are notified via `vim.notify` (or the configured `notify` wrapper); CLI
+errors show the first line of `message`/`description` and point to
+`:DevcontainerLogs`. Spawn failures (missing CLI/Docker) notify clearly and do
+not crash.
+
+==============================================================================
+5. LUA API                                                 *devcontainer-api*
+
+Require the module:
+
+>lua
+    local dc = require("devcontainer")
+<
+
+                                                          *devcontainer.setup()*
+dc.setup(opts)
+    Validate/merge configuration, define highlights, register commands and
+    autocommands, and refresh the current workspace.
+
+dc.up(opts?, on_done?)                                    *devcontainer.up()*
+    Start/create the container. `opts` may contain `bufnr`, `cwd`, and
+    `extra_args` (list of strings passed verbatim to the CLI, replacing
+    `up.extra_args` for this call).
+
+dc.build(opts?, on_done?)                                 *devcontainer.build()*
+    Build the image. `opts`: `no_cache` (boolean -> `--no-cache`), `bufnr`,
+    `cwd`, `extra_args`.
+
+dc.rebuild(opts?, on_done?)                             *devcontainer.rebuild()*
+    Recreate via `up --remove-existing-container`. `opts`: `no_cache` (boolean
+    -> `--build-no-cache`), `bufnr`, `cwd`, `extra_args`.
+
+dc.stop(opts?, on_done?)                                  *devcontainer.stop()*
+    Stop the container using Docker labels. `opts`: `bufnr`, `cwd`.
+
+dc.shell()                                                *devcontainer.shell()*
+    Toggle the shell terminal for the current workspace. Returns boolean true
+    when opened, false when hidden or refused.
+
+dc.status(ws?)                                           *devcontainer.status()*
+    Return a deep-copied cached state snapshot without I/O. `ws` may be a
+    workspace root string or nil for the current workspace. Snapshot shape:
+
+>lua
+    {
+      workspace = "/abs/path",
+      config_path = "/abs/path/.devcontainer/devcontainer.json" or nil,
+      has_config = true,
+      container = { state = "unknown"|"running"|"stopped", id = "..." or nil },
+      activity = "idle"|"building"|"starting"|"stopping",
+      error = nil or { op = "up"|"build"|"rebuild"|"stop", message = "..." },
+      result = nil or { containerId, remoteUser, remoteWorkspaceFolder },
+    }
+<
+
+dc.refresh(ws?, cb?)                                    *devcontainer.refresh()*
+    Async presence + Docker state refresh. `ws` may be a workspace path string,
+    a context table (`{ cwd }`, `{ bufnr }`, `{ winid }`), or nil for the current
+    workspace. `cb(snapshot)` is called after discovery; Docker failure sets
+    `container.state = "unknown"` without crashing.
+
+Operations accept `on_done(err, result)`:
+- `err` is nil on success, otherwise `{ kind, message }` where `kind` is one of
+  `"spawn"`, `"exit"`, `"parse"`, `"config"`, `"busy"`.
+- `result` contains parsed CLI fields (`raw`, `outcome`, `containerId`,
+  `remoteUser`, `remoteWorkspaceFolder`, `message`, `description`).
+- `up`/`build`/`rebuild` return a CLI handle `{ pid, kill }` when spawned (or nil
+  for immediate errors); cancellation is not wired to commands.
+
+Successive operations clear the previous error when they start and on success.
+A non-default `docker_path` is passed to the CLI as `--docker-path` and used
+directly for `docker` commands. State-change events fire as
+`User DevcontainerStateChanged` with the snapshot in `data`.
+
+CLI helpers in `require("devcontainer.cli")`:
+- `up_argv(ws, cfg, opts)`, `build_argv(ws, cfg, opts)`,
+  `exec_argv(ws, cfg, cmd, opts)` build argument lists.
+- `parse(stdout, stderr, code, signal)` parses the last decodable stdout line
+  starting with `{` as JSON (returns `err, result`).
+- `run(argv, opts, on_done)` runs asynchronously, streams stderr into the log
+  ring, and returns `{ pid, kill }` or nil on spawn failure.
+- `check(cb)` caches an async `--version` check; `reset_check()` clears it.
+
+==============================================================================
+6. CONFIGURATION                                   *devcontainer-configuration*
+
+Defaults passed to setup(); all fields optional:
+
+>lua
+    {
+      cli_path = "devcontainer",     -- string or function returning argv list
+      docker_path = "docker",
+      config_file = nil,
+      workspace_folder = nil,        -- function(ctx) -> absolute path string
+      up = { extra_args = {} },
+      build = { extra_args = {} },
+      terminal = {
+        layout = "float",            -- "float" | "vertical" | "horizontal"
+        size = 0.8,                  -- fraction (0 < size <= 1) or integer
+        border = "rounded",
+        title = nil,                 -- default "devcontainer: <workspace basename>"
+        winblend = 0,
+        row = nil, col = nil,        -- float position fractions; default centered
+        auto_close = true,
+        start_insert = true,
+        shell = "bash",              -- string or argv list
+        resize_step = 2,
+        keymaps = { close = "<C-q>" },
+      },
+      stop = { timeout = 10 },
+      statusline = {
+        label = "dc",
+        icons = {
+          running = "●", stopped = "○",
+          building = "◐", starting = "◐", stopping = "◐",
+          error = "✗", no_config = "·", unknown = "?",
+        },
+        format = nil,                -- function(snapshot, defaults) -> string
+        highlights = {},             -- per-state nvim_set_hl specs
+      },
+      refresh = { poll_interval = 0 }, -- seconds; 0 = event-driven only
+      notify = nil,                  -- function(msg, level)
+      log_level = "info",            -- reserved; no filtering in this MVP
+    }
+<
+
+Notes:
+- `terminal.keymaps` replaces the default table instead of merging, so passing
+  `keymaps = {}` disables the default normal-mode `<C-q>` close mapping.
+- `cli_path` may be a function returning an argv list such as
+  `function() return { "npx", "devcontainer" } end`. An invalid/empty return is
+  surfaced as an error.
+- `terminal.size`: fractions `0 < size <= 1` use editor proportions; integers
+  `> 1` are absolute rows/columns. `row`/`col` for floats are fractions of editor
+  lines/columns.
+- `statusline.format(snapshot, defaults)` receives the state snapshot and a
+  defaults table `{ kind, state, icon, label, highlight, text }`; returning a
+  string overrides the default icon+label text. Returning nil keeps default.
+- `statusline.highlights` keys are state kinds: `no_config`, `stopped`,
+  `running`, `building`, `starting`, `stopping`, `error`, `unknown`. Values are
+  `nvim_set_hl` specs applied to `DevcontainerStatus<Kind>`.
+- `refresh.poll_interval > 0` polls known workspaces on that interval (seconds);
+  `0` disables polling and uses event triggers only.
+- `notify(msg, level)` wraps all plugin notifications.
+- Validation errors (unknown layout, bad size, non-function workspace_folder or
+  format, invalid keymaps/shell/poll_interval types, etc.) are raised clearly by
+  `setup()`.
+
+==============================================================================
+7. SHELL TERMINAL                                     *devcontainer-terminal*
+
+One shell terminal exists per canonical workspace root. Opening requires cached
+`container.state == "running"`; otherwise the plugin warns
+"container not running — run :DevcontainerUp" and returns without starting `up`
+implicitly. Use `:DevcontainerRefresh` if state is stale/unknown.
+
+Opening/behaviour:
+- Creates a terminal buffer and starts `devcontainer exec --workspace-folder
+  <ws> [--config <cfg>] [--terminal-columns C --terminal-rows R] <shell>` with
+  `jobstart(..., { term = true, cwd = ws })`. `terminal.shell` defaults to
+  `{"bash"}` (a string is passed as one command).
+- `:DevcontainerShell` / `dc.shell()` toggles: if the terminal window is visible,
+  it hides the window while keeping the shell job and buffer alive; toggling again
+  shows the same session. Closing or hiding remembers size for this session.
+- `layout = "float"`: centered float (or at `row`/`col` fractions), width/height
+  from `size` (fraction or absolute), with `border`, optional `title`, and
+  `winblend`. Resize with `terminal.resize(ws, direction, step)` or the `<Plug>`
+  mappings below; clamped to editor bounds and recomputed on `VimResized`.
+- `layout = "vertical"`: right-side split, width from `size` (column fraction or
+  integer columns). Resize natively with window commands (`CTRL-W >`, `CTRL-W <`).
+- `layout = "horizontal"`: bottom split, height from `size` (line fraction or
+  integer rows). Resize natively with `CTRL-W +`, `CTRL-W -`.
+- On shell exit with `auto_close = true`, the window and buffer are removed,
+  saved size is remembered, a non-zero exit warns to check `terminal.shell`,
+  state refreshes, and `User DevcontainerShellExit` fires with `data.workspace`.
+- `start_insert = true` enters terminal insert mode when the shell opens.
+
+Mappings (nothing is stolen from terminal mode except `<Esc>`):
+- Buffer-local terminal mode: `<Esc>` -> `<C-\><C-n>` to leave terminal mode.
+  Normal-mode window navigation (`<C-w>...`) then works natively.
+- Buffer-local normal mode: `terminal.keymaps.close` (default `<C-q>`) hides the
+  window without killing the shell job. Disable with `keymaps = {}`.
+- Global normal-mode `<Plug>` mappings for resizing the current terminal window:
+  - `<Plug>(devcontainer-resize-left)`
+  - `<Plug>(devcontainer-resize-right)`
+  - `<Plug>(devcontainer-resize-up)`
+  - `<Plug>(devcontainer-resize-down)`
+
+  They are opt-in; map them yourself, for example:
+
+>lua
+    vim.keymap.set("n", "<C-Left>",  "<Plug>(devcontainer-resize-left)")
+    vim.keymap.set("n", "<C-Right>", "<Plug>(devcontainer-resize-right)")
+    vim.keymap.set("n", "<C-Up>",    "<Plug>(devcontainer-resize-up)")
+    vim.keymap.set("n", "<C-Down>",  "<Plug>(devcontainer-resize-down)")
+<
+
+All resize steps use `terminal.resize_step` (default 2). Cross-session size
+persistence is not included; the configured `size` is used in a new session.
+
+==============================================================================
+8. STATUSLINE                                        *devcontainer-statusline*
+
+Module: `require("devcontainer.statusline")`.
+
+`component(opts?)` returns `{ text, hl, state }`:
+- `state` is one of `no_config`, `building`, `starting`, `stopping`, `error`,
+  `running`, `unknown`, `stopped`.
+- `hl` is `DevcontainerStatus<Kind>`.
+- `text` is `<icon> <label>` by default, e.g. `● dc`, `○ dc`, `✗ dc`.
+
+`render(opts?)` returns a native statusline expression string
+`%#DevcontainerStatus<Kind>#<escaped text>%*`.
+
+`opts` may be `{ workspace = "<root>" }`, `{ bufnr = N }`, `{ winid = N }`, a
+workspace context table, or omitted (current buffer). Rendering is synchronous
+and reads cached state; Docker/CLI calls are never made from render. `setup()`
+installs a 120 ms spinner timer only while any workspace has activity; it stops
+at idle. State updates trigger `redrawstatus`.
+
+Priority order:
+1. `has_config == false` -> `no_config`
+2. `activity ~= "idle"` -> `building` / `starting` / `stopping`
+3. `error ~= nil` -> `error`
+4. `container.state == "running"` -> `running`
+5. `container.state == "unknown"` -> `unknown`
+6. otherwise -> `stopped`
+
+While building/starting/stopping and using the default icon for that state, the
+icon cycles spinner frames. Custom starting/building/stopping icons are shown
+statically.
+
+Default highlight groups (all overridable via `statusline.highlights`):
+- `DevcontainerStatusNoConfig` -> `Comment`
+- `DevcontainerStatusStopped` -> `DiagnosticWarn`
+- `DevcontainerStatusRunning` -> `DiagnosticOk`
+- `DevcontainerStatusBuilding`, `DevcontainerStatusStarting`,
+  `DevcontainerStatusStopping` -> `DiagnosticInfo`
+- `DevcontainerStatusError` -> `DiagnosticError`
+- `DevcontainerStatusUnknown` -> `Comment`
+
+Native statusline example (`vim.opt.statusline`):
+>lua
+    vim.opt.statusline =
+      "%f %h%m%r%=%{% v:lua.require'devcontainer.statusline'.render() %}"
+<
+
+lualine component example:
+>lua
+    require("lualine").setup({
+      sections = {
+        lualine_x = {
+          {
+            function()
+              return require("devcontainer.statusline").component().text
+            end,
+          },
+        },
+      },
+    })
+<
+
+Custom format/icons/label/highlights:
+>lua
+    require("devcontainer").setup({
+      statusline = {
+        label = "devcontainer",
+        icons = { running = "R", stopped = "S" },
+        format = function(snapshot, defaults)
+          -- defaults = { kind, state, icon, label, highlight, text }
+          return defaults.icon .. " " .. defaults.label
+        end,
+        highlights = {
+          running = { fg = "#98c379" },
+          no_config = { link = "Comment" },
+        },
+      },
+    })
+<
+
+Refresh triggers installed by `setup()`: initial refresh, `DirChanged`,
+`FocusGained`, `BufEnter` when the current buffer's workspace differs from the
+window's last known workspace, shell exit (`User DevcontainerShellExit`), optional
+`refresh.poll_interval` timer over known workspaces, and `WinClosed` cleanup of
+workspace tracking. External Docker changes are picked up on the next trigger or
+via `:DevcontainerRefresh`.
+
+==============================================================================
+9. HEALTH AND LOGS                                *devcontainer-health-logs*
+
+`:checkhealth devcontainer` reports:
+- Neovim version check (>= 0.10).
+- `devcontainer --version` via cached CLI check, or the error/cause.
+- Docker server version via `docker version --format {{.Server.Version}}`, or why
+  it failed/timed out.
+- Current workspace root and detected config path.
+
+`:DevcontainerLogs` opens a scratch buffer with the per-workspace log ring (last
+200 KB): streamed CLI stderr, CLI stdout on error, and Docker error output or
+spawn messages. CLI output is never toasted line-by-line.
+
+==============================================================================
+10. LIMITATIONS                                    *devcontainer-limitations*
+
+- Stop is Docker-only because the CLI has no down/stop command. Discovery runs
+  `docker ps -a --filter label=devcontainer.local_folder=<ws>` with a format
+  including `devcontainer.config_file`, prefers a running row, and filters by the
+  known config label when state has one. `docker stop -t <timeout> <id>` stops
+  only that container. Compose projects may leave networks and auxiliary
+  containers untouched; Compose-aware teardown is not implemented.
+- Symlinked workspaces are canonicalized with `uv.fs_realpath` before CLI
+  invocation and label filtering so Docker labels match. Nonexistent paths fall
+  back to lexical normalization. Windows is untested.
+- Only `.devcontainer/devcontainer.json` and `.devcontainer.json` are
+  auto-detected. Repos with multiple configs (e.g.
+  `.devcontainer/<name>/devcontainer.json`) must set `config_file`; it is passed
+  as `--config` and also disambiguates Container discovery via label.
+- `:DevcontainerRebuild!` passes `--remove-existing-container --build-no-cache`
+  with no speculative automatic fallback. Verify on your installed CLI version
+  that this performs a no-cache image build; if a version ignores it, manually run
+  `devcontainer build --no-cache`, then `devcontainer up
+  --remove-existing-container`.
+- Only the last decodable stdout line starting with `{` is parsed as JSON; errors
+  fall back to compact message/description, last stderr lines, or exit
+  code/signal. See `:DevcontainerLogs` for full stderr/stdout-on-error.
+- If the image has no `bash`, `exec` fails or exits non-zero; set
+  `terminal.shell` to an available shell/argv list and check the warning/logs.
+- In-flight CLI processes when Neovim exits may receive SIGHUP; there are no
+  cross-session locks. State truth comes from Docker labels on next discovery;
+  Docker failure sets `container.state = "unknown"`.
+- Multiple Neovim instances on one workspace may show stale state until refresh;
+  Docker labels keep discovery correct.
+- Build while running is allowed and does not restart the container, matching
+  the CLI.
+- A workspace without config refuses lifecycle commands and shows `no_config` in
+  the statusline.
+- Missing CLI or Docker binaries/daemons are reported via notifications and
+  `unknown`/error state without crashing; `:checkhealth devcontainer` shows the
+  cause.
+
+Deferred/not included in the MVP: own devcontainer.json parser, running Neovim
+inside the container or attach flows, Compose-aware teardown, dotfiles/features/
+templates UI, automatic `up` before shell (`terminal.auto_up`), one-off
+`:DevcontainerExec`, cancellation wiring for returned CLI handles, cross-session
+terminal size persistence, per-config shells, extra first-class CLI flags beyond
+`extra_args`, multi-config picker, and `up --include-configuration` details.
+
+==============================================================================
+11. TESTING AND INTEGRATION CHECKLIST                *devcontainer-testing*
+
+Automated headless suite (pure Lua unit tests + fake executable devcontainer and
+docker fixtures; no daemon or real CLI required):
+
+>sh
+    nvim --headless -u tests/minimal_init.lua -l tests/run.lua
+<
+
+See README.md for test layout and the full manual integration checklist. Before
+relying on a release, verify against a real sample repository and Docker daemon:
+
+- `:checkhealth devcontainer` shows Neovim, CLI version, Docker server version,
+  and workspace/config.
+- Commands work with defaults before `setup()`; setup validates config, defines
+  highlights, and registers autocmds; invalid config raises clear errors.
+- `:DevcontainerUp` -> running, status details/logs populated; `:DevcontainerStop`
+  stops only the workspace container and no-op stop is safe; up restarts stopped
+  container. Test multiple configs, labels, and symlinked workspace paths.
+- Build / build! function; rebuild uses remove-existing; rebuild! performs a real
+  no-cache image build on the installed CLI version (confirm in logs; use manual
+  build --no-cache + up remove-existing workaround if ignored).
+- Shell refuses when not running; opens in float/vertical/horizontal; `<Esc>`
+  returns to normal mode; close key hides without killing; toggle reopens same
+  session; `<Plug>` float resize and native split resizing work; VimResized keeps
+  float in bounds; auto_close cleans up on exit; missing bash gives clear hint.
+- Statusline cycles no_config/stopped/starting/building/stopping/running/error,
+  spinner runs only while active and stops idle, external docker stop +
+  FocusGained refreshes to stopped, native and lualine snippets work, highlight
+  overrides apply.
+- Explicit config_file disambiguates multiple configs; no-config workspace refuses;
+  missing CLI/Docker spawn errors notify without crashing; CLI error JSON/exit
+  surfaces compact message and logs; busy workspace rejects concurrent operations.
+
+vim:tw=78:ts=8:noet:ft=help:norl:
