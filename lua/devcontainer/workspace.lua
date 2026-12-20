@@ -99,7 +99,22 @@ local function context(ctx)
   return bufnr, cwd, explicit_buf
 end
 
+local function terminal_workspace(bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil
+  end
+  local ws = vim.b[bufnr].devcontainer_workspace
+  if type(ws) == "string" and ws ~= "" then
+    return ws
+  end
+  return nil
+end
+
 local function buffer_dir(bufnr)
+  local ws = terminal_workspace(bufnr)
+  if ws then
+    return ws
+  end
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return nil
   end
@@ -163,6 +178,12 @@ end
 function M.resolve(ctx)
   local cfg = config.get()
   local bufnr, cwd, explicit_buf = context(ctx)
+  if explicit_buf then
+    local ws = terminal_workspace(bufnr)
+    if ws then
+      cwd = ws
+    end
+  end
 
   if type(cfg.workspace_folder) == "function" then
     local override = cfg.workspace_folder({

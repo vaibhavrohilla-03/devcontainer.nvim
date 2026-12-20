@@ -9,7 +9,7 @@ CONTENTS                                                    *devcontainer-toc*
 4. Commands ....................................... |devcontainer-commands|
 5. Lua API ............................................. |devcontainer-api|
 6. Configuration ............................... |devcontainer-configuration|
-7. Shell terminal ................................ |devcontainer-terminal|
+7. Shell and build terminals ..................... |devcontainer-terminal|
 8. Statusline .................................... |devcontainer-statusline|
 9. Health and logs .............................. |devcontainer-health-logs|
 10. Limitations ................................ |devcontainer-limitations|
@@ -20,8 +20,8 @@ CONTENTS                                                    *devcontainer-toc*
 
 devcontainer.nvim manages Dev Containers by delegating everything to the official
 `devcontainer` CLI (@devcontainers/cli). It provides container lifecycle commands
-(up, build, rebuild, rebuild without cache, stop), a resizable shell terminal
-(float, vertical, horizontal), and a statusline component.
+(up, build, rebuild, rebuild without cache, stop), resizable shell and live
+build-output terminals (float, vertical, horizontal), and a statusline component.
 
 The plugin never parses devcontainer.json. Config "presence" is a filesystem check
 for `.devcontainer/devcontainer.json`, `.devcontainer.json`, or an explicit
@@ -82,11 +82,12 @@ Workspace detection:
     Start/create the container for the current workspace.
 
 :DevcontainerBuild[!]                                    *:DevcontainerBuild*
-    Build the image without running. With `!`, pass `--no-cache`.
+    Build the image without running, streaming CLI output in a live task
+    terminal. With `!`, pass `--no-cache`.
 
 :DevcontainerRebuild[!]                                  *:DevcontainerRebuild*
-    Recreate the container via `up --remove-existing-container`. With `!`, also
-    pass `--build-no-cache`.
+    Recreate the container via `up --remove-existing-container`, streaming CLI
+    output in a live task terminal. With `!`, also pass `--build-no-cache`.
 
 :DevcontainerStop                                        *:DevcontainerStop*
     Find the workspace container via Docker labels and run
@@ -138,12 +139,13 @@ dc.up(opts?, on_done?)                                    *devcontainer.up()*
     `up.extra_args` for this call).
 
 dc.build(opts?, on_done?)                                 *devcontainer.build()*
-    Build the image. `opts`: `no_cache` (boolean -> `--no-cache`), `bufnr`,
-    `cwd`, `extra_args`.
+    Build the image in a live task terminal. `opts`: `no_cache` (boolean ->
+    `--no-cache`), `bufnr`, `cwd`, `extra_args`.
 
 dc.rebuild(opts?, on_done?)                             *devcontainer.rebuild()*
-    Recreate via `up --remove-existing-container`. `opts`: `no_cache` (boolean
-    -> `--build-no-cache`), `bufnr`, `cwd`, `extra_args`.
+    Recreate via `up --remove-existing-container` in a live task terminal.
+    `opts`: `no_cache` (boolean -> `--build-no-cache`), `bufnr`, `cwd`,
+    `extra_args`.
 
 dc.stop(opts?, on_done?)                                  *devcontainer.stop()*
     Stop the container using Docker labels. `opts`: `bufnr`, `cwd`.
@@ -213,7 +215,7 @@ Defaults passed to setup(); all fields optional:
         layout = "float",            -- "float" | "vertical" | "horizontal"
         size = 0.8,                  -- fraction (0 < size <= 1) or integer
         border = "rounded",
-        title = nil,                 -- default "devcontainer: <workspace basename>"
+        title = nil,                 -- override shell/build task window titles
         winblend = 0,
         row = nil, col = nil,        -- float position fractions; default centered
         auto_close = true,
@@ -264,8 +266,27 @@ Notes:
   `setup()`.
 
 ==============================================================================
-7. SHELL TERMINAL                                     *devcontainer-terminal*
+7. SHELL AND BUILD TERMINALS                          *devcontainer-terminal*
 
+Build task terminal ~
+:DevcontainerBuild, :DevcontainerBuild!, :DevcontainerRebuild, and
+:DevcontainerRebuild! run the CLI in a real PTY (`jobstart(..., { term = true })`)
+and stream merged stdout/stderr live in a separate task terminal per workspace.
+The window uses `terminal.layout`, `size`, `row`/`col`, `border`, `title`,
+`winblend`, resize step, and the same buffer mappings as the shell terminal.
+Default titles are `devcontainer build: <workspace basename>` and
+`devcontainer rebuild: <workspace basename>`; `terminal.title` overrides both.
+- On success the task window and buffer close after the result is parsed.
+- On failure the window stays open for inspection. The close mapping hides a
+  still-running task and dismisses a finished one.
+- Merged output is copied to |:DevcontainerLogs| with ANSI/control sequences
+  stripped; final JSON parsing also runs on the stripped stream.
+- Build tasks are separate from shell terminals so both can coexist.
+  `terminal.auto_close`, `start_insert`, and `shell` apply only to the shell.
+  `:DevcontainerUp` remains a quiet captured operation.
+- Commands invoked from a plugin terminal buffer resolve that buffer's workspace.
+
+Shell terminal ~
 One shell terminal exists per canonical workspace root. Opening requires cached
 `container.state == "running"`; otherwise the plugin warns
 "container not running — run :DevcontainerUp" and returns without starting `up`
@@ -296,7 +317,9 @@ Mappings (nothing is stolen from terminal mode except `<Esc>`):
 - Buffer-local terminal mode: `<Esc>` -> `<C-\><C-n>` to leave terminal mode.
   Normal-mode window navigation (`<C-w>...`) then works natively.
 - Buffer-local normal mode: `terminal.keymaps.close` (default `<C-q>`) hides the
-  window without killing the shell job. Disable with `keymaps = {}`.
+  window without killing the shell job. On a build task it hides while running
+  and removes the task buffer after the job has finished. Disable with
+  `keymaps = {}`.
 - Global normal-mode `<Plug>` mappings for resizing the current terminal window:
   - `<Plug>(devcontainer-resize-left)`
   - `<Plug>(devcontainer-resize-right)`
@@ -440,7 +463,12 @@ spawn messages. CLI output is never toasted line-by-line.
   --remove-existing-container`.
 - Only the last decodable stdout line starting with `{` is parsed as JSON; errors
   fall back to compact message/description, last stderr lines, or exit
-  code/signal. See `:DevcontainerLogs` for full stderr/stdout-on-error.
+  code/signal. Build/rebuild task terminals use a PTY, so ANSI/control sequences
+  and `\r` progress are stripped before JSON parsing and logging. See
+  `:DevcontainerLogs` for merged build output and stdout-on-error.
+- Successful build/rebuild task terminals close and remove their buffer; recent
+  output remains in the 200 KB `:DevcontainerLogs` ring. Failed tasks stay open.
+  Closing a running task window hides it without cancelling the CLI process.
 - If the image has no `bash`, `exec` fails or exits non-zero; set
   `terminal.shell` to an available shell/argv list and check the warning/logs.
 - In-flight CLI processes when Neovim exits may receive SIGHUP; there are no
@@ -480,12 +508,18 @@ relying on a release, verify against a real sample repository and Docker daemon:
   and workspace/config.
 - Commands work with defaults before `setup()`; setup validates config, defines
   highlights, and registers autocmds; invalid config raises clear errors.
-- `:DevcontainerUp` -> running, status details/logs populated; `:DevcontainerStop`
-  stops only the workspace container and no-op stop is safe; up restarts stopped
-  container. Test multiple configs, labels, and symlinked workspace paths.
-- Build / build! function; rebuild uses remove-existing; rebuild! performs a real
-  no-cache image build on the installed CLI version (confirm in logs; use manual
-  build --no-cache + up remove-existing workaround if ignored).
+- `:DevcontainerUp` -> running (no terminal window), status details/logs
+  populated; `:DevcontainerStop` stops only the workspace container and no-op
+  stop is safe; up restarts stopped container. Test multiple configs, labels,
+  and symlinked workspace paths.
+- Build/build! and rebuild/rebuild! stream merged output in the configured
+  task terminal (float/vertical/horizontal, title, mappings); ANSI/progress
+  parses cleanly; success closes the task window/buffer; failure keeps it open
+  and the close key dismisses it; commands from the task buffer target the
+  workspace; shell/task terminals coexist and resize independently. Rebuild
+  uses remove-existing; rebuild! performs a real no-cache image build on the
+  installed CLI version (confirm in logs; use manual build --no-cache + up
+  remove-existing workaround if ignored).
 - Shell refuses when not running; opens in float/vertical/horizontal; `<Esc>`
   returns to normal mode; close key hides without killing; toggle reopens same
   session; `<Plug>` float resize and native split resizing work; VimResized keeps

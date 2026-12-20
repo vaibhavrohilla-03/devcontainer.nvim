@@ -128,7 +128,12 @@ local function run_up(op, opts, on_done)
     return nil
   end
 
-  return cli.run(built, { cwd = pre.ws, workspace = pre.ws }, function(err, result)
+  local run_opts = { cwd = pre.ws, workspace = pre.ws }
+  if op == "rebuild" then
+    run_opts.terminal = true
+    run_opts.title = "devcontainer rebuild: " .. vim.fn.fnamemodify(pre.ws, ":t")
+  end
+  return cli.run(built, run_opts, function(err, result)
     if err then
       finish_cli(op, pre, err, result, on_done)
     else
@@ -164,7 +169,12 @@ function M.build(opts, on_done)
     return nil
   end
 
-  return cli.run(built, { cwd = pre.ws, workspace = pre.ws }, function(err, result)
+  return cli.run(built, {
+    cwd = pre.ws,
+    workspace = pre.ws,
+    terminal = true,
+    title = "devcontainer build: " .. vim.fn.fnamemodify(pre.ws, ":t"),
+  }, function(err, result)
     if err then
       finish_cli("build", pre, err, result, on_done)
     else

@@ -110,6 +110,19 @@ local function first_line(s)
   return line and vim.trim(line) or ""
 end
 
+local function strip_terminal_sequences(s)
+  if not s or s == "" then
+    return s
+  end
+  s = s:gsub("\27%][^\7\27]*\7", "")
+  s = s:gsub("\27%][^\27]*\27\\", "")
+  s = s:gsub("\27%[[0-?]*[ -/]*[@-~]", "")
+  s = s:gsub("\27[@-Z\\-_]", "")
+  s = s:gsub("\r\n", "\n")
+  s = s:gsub("\r", "\n")
+  return s
+end
+
 local function json_error_message(json)
   if not json then
     return nil
@@ -225,6 +238,65 @@ function M.run(argv, opts, on_done)
       end
       on_done(err, result or { raw = out })
     end)
+  end
+
+  if opts.terminal then
+    local terminal = require("devcontainer.terminal")
+    local chunks = {}
+    local function finish_terminal(code)
+      vim.schedule(function()
+        if done then
+          return
+        end
+        done = true
+        local clean = strip_terminal_sequences(table.concat(chunks))
+        local err, result = M.parse(clean, clean, code or 0, 0)
+        if not err then
+          terminal.close_task(workspace, true)
+        end
+        on_done(err, result or { raw = clean })
+      end)
+    end
+
+    local job, spawn_err = terminal.spawn_task(workspace, argv, {
+      cwd = opts.cwd,
+      title = opts.title,
+      on_output = function(text)
+        chunks[#chunks + 1] = text
+        local clean = strip_terminal_sequences(text)
+        if clean ~= "" then
+          log.push(workspace, clean)
+        end
+        if opts.on_output then
+          pcall(opts.on_output, text)
+        end
+      end,
+      on_exit = function(code)
+        finish_terminal(code)
+      end,
+    })
+    if not job then
+      local msg = tostring(spawn_err)
+      if not msg:match("ENOENT") and not msg:match("no such file") then
+        msg = "failed to start devcontainer CLI: " .. msg
+      end
+      vim.schedule(function()
+        if done then
+          return
+        end
+        done = true
+        log.push(workspace, msg)
+        on_done({ kind = "spawn", message = msg }, { raw = "" })
+      end)
+      return nil
+    end
+
+    return {
+      pid = job,
+      kill = function(_, signal)
+        pcall(vim.fn.jobstop, job)
+      end,
+    }
   end
 
   local system_opts = {

@@ -5,6 +5,7 @@ local cli = require("devcontainer.cli")
 local state = require("devcontainer.state")
 
 local terminals = {}
+local tasks = {}
 
 local function clamp(v, lo, hi)
   if v < lo then
@@ -106,7 +107,7 @@ local function remember_size(t, win)
   end
 end
 
-local function open_window(ws, t, buf, termcfg)
+local function open_window(ws, t, buf, termcfg, default_title)
   local layout = termcfg.layout
   if t.layout ~= layout then
     t.layout = layout
@@ -128,7 +129,7 @@ local function open_window(ws, t, buf, termcfg)
     }
     local title = termcfg.title
     if title == nil then
-      title = "devcontainer: " .. vim.fn.fnamemodify(ws, ":t")
+      title = default_title or ("devcontainer: " .. vim.fn.fnamemodify(ws, ":t"))
     end
     if title and border ~= "none" then
       opts.title = tostring(title)
@@ -167,7 +168,7 @@ local function open_window(ws, t, buf, termcfg)
   return win
 end
 
-local function set_buffer_keymaps(ws, buf, termcfg)
+local function set_buffer_keymaps(ws, buf, termcfg, close_fn)
   vim.b[buf].devcontainer_workspace = ws
   vim.keymap.set("t", "<Esc>", "<C-\\><C-n>", {
     buffer = buf,
@@ -175,9 +176,10 @@ local function set_buffer_keymaps(ws, buf, termcfg)
   })
   local close_key = termcfg.keymaps and termcfg.keymaps.close
   if type(close_key) == "string" and close_key ~= "" then
-    vim.keymap.set("n", close_key, function()
+    local close = close_fn or function()
       M.close(ws)
-    end, {
+    end
+    vim.keymap.set("n", close_key, close, {
       buffer = buf,
       nowait = true,
       silent = true,
@@ -367,21 +369,16 @@ local RESIZE_DELTA = {
   down = { 0, 1 },
 }
 
-function M.resize(ws, direction, step)
+local function resize_terminal(t, direction, step, termcfg)
   local delta = RESIZE_DELTA[direction]
-  if not delta then
-    return
-  end
-  local t = terminals[ws]
-  if not t then
+  if not delta or not t then
     return
   end
   local win = find_window(t)
   if not win then
     return
   end
-  local cfg = config.get()
-  local termcfg = cfg.terminal
+  termcfg = termcfg or config.get().terminal
   step = step or termcfg.resize_step or 2
   local dw, dh = delta[1] * step, delta[2] * step
 
@@ -417,12 +414,109 @@ function M.resize(ws, direction, step)
   end
 end
 
-local function workspace_for_buf(buf)
+function M.resize(ws, direction, step)
+  resize_terminal(terminals[ws], direction, step, config.get().terminal)
+end
+
+local function entry_for_buf(buf)
   for ws, t in pairs(terminals) do
     if t.bufnr == buf then
-      return ws
+      return ws, t
     end
   end
+  for ws, t in pairs(tasks) do
+    if t.bufnr == buf then
+      return ws, t
+    end
+  end
+end
+
+function M.spawn_task(ws, argv, opts)
+  opts = opts or {}
+  local termcfg = config.get().terminal
+  local t = tasks[ws]
+  if t then
+    cleanup_terminal(t)
+  else
+    t = {}
+    tasks[ws] = t
+  end
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.b[buf].devcontainer_workspace = ws
+  t.bufnr = buf
+
+  local win = open_window(ws, t, buf, termcfg, opts.title)
+  t.winid = win
+  set_buffer_keymaps(ws, buf, termcfg, function()
+    M.close_task(ws)
+  end)
+
+  local ok, job = pcall(vim.fn.jobstart, argv, {
+    term = true,
+    cwd = opts.cwd or ws,
+    on_stdout = function(_, data)
+      if data and opts.on_output then
+        pcall(opts.on_output, table.concat(data, "\n"))
+      end
+    end,
+    on_exit = function(job_id, code, event)
+      vim.schedule(function()
+        local cur = tasks[ws]
+        if not cur or cur.job_id ~= job_id then
+          return
+        end
+        cur.job_id = nil
+        cur.alive = false
+        if opts.on_exit then
+          pcall(opts.on_exit, code, event)
+        end
+      end)
+    end,
+  })
+  if not ok or type(job) ~= "number" or job <= 0 then
+    local msg = ok and ("jobstart returned " .. tostring(job)) or tostring(job)
+    M.close_task(ws, true)
+    return nil, msg
+  end
+
+  t.job_id = job
+  t.alive = true
+  if vim.api.nvim_win_is_valid(win) and vim.api.nvim_get_current_win() ~= win then
+    pcall(vim.api.nvim_set_current_win, win)
+  end
+  return job
+end
+
+function M.close_task(ws, discard)
+  local t = tasks[ws]
+  if not t then
+    return false
+  end
+  local win = find_window(t)
+  if win then
+    remember_size(t, win)
+    pcall(vim.api.nvim_win_close, win, true)
+    t.winid = nil
+  end
+  if discard or not t.alive then
+    if t.bufnr and vim.api.nvim_buf_is_valid(t.bufnr) then
+      pcall(vim.api.nvim_buf_delete, t.bufnr, { force = true })
+    end
+    t.bufnr = nil
+    t.winid = nil
+    if discard and t.job_id then
+      pcall(vim.fn.jobstop, t.job_id)
+      t.job_id = nil
+      t.alive = false
+    end
+    if not discard then
+      t.job_id = nil
+    end
+  end
+  return win ~= nil or discard
 end
 
 local did_setup = false
@@ -438,20 +532,22 @@ function M.setup()
     group = group,
     callback = function()
       local cfg = config.get()
-      for _, t in pairs(terminals) do
-        if t.layout == "float" and t.alive then
-          local win = find_window(t)
-          if win then
-            local ok, wc = pcall(vim.api.nvim_win_get_config, win)
-            if ok and wc and wc.relative and wc.relative ~= "" then
-              local w, h, row, col = compute_float(t, cfg.terminal)
-              pcall(vim.api.nvim_win_set_config, win, {
-                relative = "editor",
-                width = w,
-                height = h,
-                row = row,
-                col = col,
-              })
+      for _, group in ipairs({ terminals, tasks }) do
+        for _, t in pairs(group) do
+          if t.layout == "float" then
+            local win = find_window(t)
+            if win then
+              local ok, wc = pcall(vim.api.nvim_win_get_config, win)
+              if ok and wc and wc.relative and wc.relative ~= "" then
+                local w, h, row, col = compute_float(t, cfg.terminal)
+                pcall(vim.api.nvim_win_set_config, win, {
+                  relative = "editor",
+                  width = w,
+                  height = h,
+                  row = row,
+                  col = col,
+                })
+              end
             end
           end
         end
@@ -461,11 +557,11 @@ function M.setup()
 
   for direction in pairs(RESIZE_DELTA) do
     vim.keymap.set("n", "<Plug>(devcontainer-resize-" .. direction .. ")", function()
-      local ws = workspace_for_buf(vim.api.nvim_get_current_buf())
-      if ws then
-        M.resize(ws, direction)
+      local _, t = entry_for_buf(vim.api.nvim_get_current_buf())
+      if t then
+        resize_terminal(t, direction, nil, config.get().terminal)
       end
-    end, { desc = "Resize devcontainer shell " .. direction })
+    end, { desc = "Resize devcontainer terminal " .. direction })
   end
 end
 
