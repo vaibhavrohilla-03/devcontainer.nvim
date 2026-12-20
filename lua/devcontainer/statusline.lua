@@ -120,6 +120,11 @@ function M.component(opts)
   local sl = cfg.statusline or {}
   local icons = sl.icons or {}
   local label = sl.label or ""
+  local logo = sl.logo
+  if logo == nil then
+    logo = config.defaults.statusline.logo
+  end
+  logo = tostring(logo)
   local icon = icons[kind]
 
   if kind == "building" or kind == "starting" or kind == "stopping" then
@@ -136,9 +141,13 @@ function M.component(opts)
     state = kind,
     icon = tostring(icon),
     label = label,
+    logo = logo,
     highlight = hl,
   }
   defaults.text = defaults.icon .. " " .. defaults.label
+  if logo ~= "" then
+    defaults.text = logo .. " " .. defaults.text
+  end
 
   local text = defaults.text
   if type(sl.format) == "function" then

@@ -24,6 +24,7 @@ M.defaults = {
   stop = { timeout = 10 },
   statusline = {
     label = "dc",
+    logo = "",
     icons = {
       running = "●",
       stopped = "○",

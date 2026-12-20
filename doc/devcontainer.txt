@@ -225,6 +225,7 @@ Defaults passed to setup(); all fields optional:
       stop = { timeout = 10 },
       statusline = {
         label = "dc",
+        logo = "",                  -- Docker whale glyph; "" hides it
         icons = {
           running = "●", stopped = "○",
           building = "◐", starting = "◐", stopping = "◐",
@@ -249,8 +250,9 @@ Notes:
   `> 1` are absolute rows/columns. `row`/`col` for floats are fractions of editor
   lines/columns.
 - `statusline.format(snapshot, defaults)` receives the state snapshot and a
-  defaults table `{ kind, state, icon, label, highlight, text }`; returning a
-  string overrides the default icon+label text. Returning nil keeps default.
+  defaults table `{ kind, state, icon, label, logo, highlight, text }`; returning a
+  string overrides the default text. Returning nil keeps the default. The default
+  text is `<logo> <icon> <label>`, e.g. ` ● dc`; `logo = ""` hides the prefix.
 - `statusline.highlights` keys are state kinds: `no_config`, `stopped`,
   `running`, `building`, `starting`, `stopping`, `error`, `unknown`. Values are
   `nvim_set_hl` specs applied to `DevcontainerStatus<Kind>`.
@@ -322,7 +324,8 @@ Module: `require("devcontainer.statusline")`.
 - `state` is one of `no_config`, `building`, `starting`, `stopping`, `error`,
   `running`, `unknown`, `stopped`.
 - `hl` is `DevcontainerStatus<Kind>`.
-- `text` is `<icon> <label>` by default, e.g. `● dc`, `○ dc`, `✗ dc`.
+- `text` is `<logo> <icon> <label>` by default, e.g. ` ● dc`, ` ○ dc`,
+  ` ✗ dc`. Set `statusline.logo = ""` to hide the logo prefix.
 
 `render(opts?)` returns a native statusline expression string
 `%#DevcontainerStatus<Kind>#<escaped text>%*`.
@@ -382,7 +385,7 @@ Custom format/icons/label/highlights:
         label = "devcontainer",
         icons = { running = "R", stopped = "S" },
         format = function(snapshot, defaults)
-          -- defaults = { kind, state, icon, label, highlight, text }
+          -- defaults = { kind, state, icon, label, logo, highlight, text }
           return defaults.icon .. " " .. defaults.label
         end,
         highlights = {
